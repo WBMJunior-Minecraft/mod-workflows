@@ -1,0 +1,348 @@
+name: Mod release
+
+# Reusable workflow: called from a mod repo's own release workflow.
+#
+# On a version tag (v1.0.0, matching `version` in gradle.properties) it:
+#   1. waits for the mod repo's Build workflow on that commit to pass,
+#   2. takes the jars that run uploaded as artifacts, so what ships is what was tested,
+#   3. creates a GitHub release with every jar and the CHANGELOG.md section,
+#   4. uploads each jar to Modrinth as its own version, with its loader and game versions.
+#
+# Step 4 uploads once the caller passes a MODRINTH_TOKEN secret (use `secrets: inherit`).
+# Without it, and on pull requests or manual runs, it is a dry run that lists what it would
+# upload in the run summary. Setting the variable MODRINTH_PUBLISH to "false" in a mod
+# repo pauses its uploads.
+#
+# Jars must be named <mod_id>-<loader>-<minecraft>-<version>.jar and be uploaded by the
+# Build workflow as artifacts whose names start with <mod_id>-. See README.md.
+
+on:
+  workflow_call:
+    inputs:
+      mod_id:
+        description: Jar prefix and artifact prefix, e.g. serverutilitycommands
+        required: true
+        type: string
+      mod_name:
+        description: Shown in the GitHub release title, e.g. Server Utility Commands
+        required: true
+        type: string
+      modrinth_project:
+        description: Modrinth project slug or id, e.g. server-utility-commands
+        required: true
+        type: string
+      expected_jars:
+        description: How many jars the Build workflow makes (versions times loaders)
+        required: true
+        type: number
+      fabric_depends:
+        description: Space-separated Modrinth slugs the Fabric jars require
+        required: false
+        type: string
+        default: fabric-api
+      neoforge_depends:
+        description: Space-separated Modrinth slugs the NeoForge jars require
+        required: false
+        type: string
+        default: ""
+      build_workflow:
+        description: File name of the workflow that builds and tests the jars
+        required: false
+        type: string
+        default: build.yml
+      release_footer:
+        description: Line added under the changelog in the GitHub release and on Modrinth
+        required: false
+        type: string
+        default: "Jars: one per Minecraft version and loader."
+    secrets:
+      MODRINTH_TOKEN:
+        required: false
+
+jobs:
+  prepare:
+    name: Check version and wait for tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_type: ${{ steps.version.outputs.version_type }}
+      is_tag: ${{ steps.version.outputs.is_tag }}
+      build_run_id: ${{ steps.build.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read and check the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version=//p' gradle.properties | tr -d '[:space:]')"
+          if [ -z "$version" ]; then
+            echo "::error::No version= line in gradle.properties."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $REF_NAME doesn't match version=$version in gradle.properties. Tag v$version, or change the version first."
+              exit 1
+            fi
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+          case "$version" in
+            *alpha*) type=alpha ;;
+            *beta*|*rc*|*pre*) type=beta ;;
+            *) type=release ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_type=$type" >> "$GITHUB_OUTPUT"
+          echo "Version $version ($type)"
+
+      - name: Wait for the Build workflow on this commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BUILD_WORKFLOW: ${{ inputs.build_workflow }}
+        run: |
+          set -eu
+          # Up to 90 minutes, since builds with server tests take a while.
+          for attempt in $(seq 1 180); do
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$BUILD_WORKFLOW/runs?head_sha=$SHA&per_page=20" \
+                    --jq '[.workflow_runs[] | select(.event == "push" or .event == "pull_request")] | sort_by(.created_at) | last')"
+            if [ -n "$run" ] && [ "$run" != "null" ]; then
+              id="$(jq -r .id <<<"$run")"
+              status="$(jq -r .status <<<"$run")"
+              conclusion="$(jq -r .conclusion <<<"$run")"
+              if [ "$status" = "completed" ]; then
+                if [ "$conclusion" = "success" ]; then
+                  echo "Build run $id passed"
+                  echo "run_id=$id" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                echo "::error::The $BUILD_WORKFLOW run on $SHA ended with '$conclusion', so nothing is released. See $(jq -r .html_url <<<"$run")"
+                exit 1
+              fi
+              echo "Build run $id is $status, checking again in 30 seconds"
+            else
+              echo "No $BUILD_WORKFLOW run for $SHA yet, checking again in 30 seconds"
+            fi
+            sleep 30
+          done
+          echo "::error::Gave up waiting for $BUILD_WORKFLOW on $SHA."
+          exit 1
+
+  release:
+    name: Release
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      MOD_ID: ${{ inputs.mod_id }}
+      MOD_NAME: ${{ inputs.mod_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VERSION_TYPE: ${{ needs.prepare.outputs.version_type }}
+      EXPECTED_JARS: ${{ inputs.expected_jars }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the tested jars
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ needs.prepare.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          pattern: ${{ inputs.mod_id }}-*
+          path: downloaded
+
+      - name: Collect jars
+        run: |
+          set -eu
+          mkdir -p dist
+          find downloaded -name "${MOD_ID}-*-${VERSION}.jar" -exec cp {} dist/ \;
+          ls -l dist
+          count="$(find dist -name '*.jar' | wc -l)"
+          if [ "$count" -ne "$EXPECTED_JARS" ]; then
+            echo "::error::Expected $EXPECTED_JARS jars for version $VERSION, found $count. Was the version changed after the build?"
+            exit 1
+          fi
+
+      - name: Write release notes
+        env:
+          FOOTER: ${{ inputs.release_footer }}
+        run: |
+          set -eu
+          # Take the CHANGELOG.md section whose heading starts with "## <version>".
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$VERSION" '
+              /^## / { if (found) exit; if (index($0, "## " v) == 1) { found = 1; next } }
+              found { print }
+            ' CHANGELOG.md > notes.md
+          fi
+          if [ ! -s notes.md ]; then
+            echo "See CHANGELOG.md for what changed." > notes.md
+          fi
+          if [ -n "$FOOTER" ]; then
+            printf '\n%s\n' "$FOOTER" >> notes.md
+          fi
+          cat notes.md
+
+      - name: Keep the jars from this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.prepare.outputs.version }}
+          path: |
+            dist/*.jar
+            notes.md
+
+      - name: Create the GitHub release
+        if: needs.prepare.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          prerelease=""
+          if [ "$VERSION_TYPE" != "release" ]; then prerelease="--prerelease"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.jar --clobber
+          else
+            gh release create "$TAG" dist/*.jar --title "$MOD_NAME $VERSION" --notes-file notes.md $prerelease
+          fi
+
+      - name: Publish to Modrinth
+        shell: bash
+        env:
+          MODRINTH_PROJECT: ${{ inputs.modrinth_project }}
+          FABRIC_DEPENDS: ${{ inputs.fabric_depends }}
+          NEOFORGE_DEPENDS: ${{ inputs.neoforge_depends }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          DRY_RUN: ${{ (needs.prepare.outputs.is_tag == 'true' && vars.MODRINTH_PUBLISH != 'false') && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+
+          jar_dir=dist
+          changelog_file=notes.md
+          api="https://api.modrinth.com/v2"
+          ua="mod-workflows-release (github.com/${GITHUB_REPOSITORY})"
+          fabric_depends="${FABRIC_DEPENDS-fabric-api}"
+          neoforge_depends="${NEOFORGE_DEPENDS-}"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+
+          if [[ "${DRY_RUN}" != "true" && -z "${MODRINTH_TOKEN:-}" ]]; then
+            echo "::warning::The MODRINTH_TOKEN secret isn't set, so nothing was uploaded to Modrinth. Add it and re-run this job."
+            DRY_RUN=true
+          fi
+
+          get() {
+            curl -sS --fail-with-body --retry 3 -H "User-Agent: ${ua}" "$api$1"
+          }
+
+          project_id="$(get "/project/${MODRINTH_PROJECT}" | jq -r '.id')"
+          echo "Modrinth project ${MODRINTH_PROJECT} is ${project_id}"
+
+          dep_json() {
+            local slugs="$1" out="[]" id
+            for slug in $slugs; do
+              id="$(get "/project/${slug}" | jq -r '.id')"
+              out="$(jq -c --arg id "$id" '. + [{project_id: $id, dependency_type: "required"}]' <<<"$out")"
+            done
+            echo "$out"
+          }
+          fabric_deps="$(dep_json "$fabric_depends")"
+          neoforge_deps="$(dep_json "$neoforge_depends")"
+
+          game_versions_all="$(get "/tag/game_version")"
+          existing="$(get "/project/${project_id}/version" | jq -r '.[].version_number')"
+
+          {
+            echo "### Modrinth ($([[ "${DRY_RUN}" == "true" ]] && echo "dry run, nothing uploaded" || echo "publishing"))"
+            echo
+            echo "| Jar | Modrinth version | Loader | Game versions | Result |"
+            echo "|---|---|---|---|---|"
+          } >>"$summary"
+
+          shopt -s nullglob
+          jars=("$jar_dir"/"${MOD_ID}"-*-"${VERSION}".jar)
+          if (( ${#jars[@]} == 0 )); then
+            echo "::error::No ${MOD_ID}-*-${VERSION}.jar files in ${jar_dir}"
+            exit 1
+          fi
+
+          failed=0
+          for jar in "${jars[@]}"; do
+            name="$(basename "$jar")"
+            rest="${name#"${MOD_ID}"-}"
+            loader="${rest%%-*}"
+            rest="${rest#"${loader}"-}"
+            mc="${rest%-"${VERSION}".jar}"
+            minor="$(cut -d. -f1-2 <<<"$mc")"
+
+            case "$loader" in
+              fabric) deps="$fabric_deps"; loader_name="Fabric" ;;
+              neoforge) deps="$neoforge_deps"; loader_name="NeoForge" ;;
+              *) echo "::error::Unknown loader in ${name}"; exit 1 ;;
+            esac
+
+            game_versions="$(jq -c --arg minor "$minor" '
+                [ .[] | select(.version_type == "release")
+                      | select(.version == $minor or (.version | startswith($minor + "."))) | .version ]
+                | sort_by(split(".") | map(tonumber? // 0))' <<<"$game_versions_all")"
+            if ! jq -e --arg mc "$mc" 'index($mc) != null' <<<"$game_versions" >/dev/null; then
+              echo "::error::Modrinth doesn't list Minecraft ${mc} as a release yet, so ${name} can't be tagged with it."
+              failed=1
+              continue
+            fi
+
+            version_number="${VERSION}+${minor}-${loader}"
+            data="$(jq -n \
+              --arg name "${VERSION} for ${loader_name} ${minor}" \
+              --arg version_number "$version_number" \
+              --rawfile changelog "$changelog_file" \
+              --argjson game_versions "$game_versions" \
+              --arg version_type "$VERSION_TYPE" \
+              --arg loader "$loader" \
+              --arg project_id "$project_id" \
+              --argjson dependencies "$deps" \
+              '{name: $name, version_number: $version_number, changelog: $changelog,
+                dependencies: $dependencies, game_versions: $game_versions,
+                version_type: $version_type, loaders: [$loader], featured: false,
+                status: "listed", project_id: $project_id,
+                file_parts: ["file"], primary_file: "file"}')"
+
+            gv_text="$(jq -r 'join(", ")' <<<"$game_versions")"
+            if grep -qxF "$version_number" <<<"$existing"; then
+              result="already on Modrinth, skipped"
+            elif [[ "${DRY_RUN}" == "true" ]]; then
+              result="would upload"
+              echo "Would upload ${name}:"
+              jq 'del(.changelog)' <<<"$data"
+            else
+              data_file="$(mktemp)"
+              printf '%s' "$data" >"$data_file"
+              if curl -sS --fail-with-body -X POST "$api/version" \
+                  -H "User-Agent: ${ua}" \
+                  -H "Authorization: ${MODRINTH_TOKEN}" \
+                  -F "data=<${data_file};type=application/json" \
+                  -F "file=@${jar};type=application/java-archive;filename=${name}" \
+                  -o response.json; then
+                result="uploaded"
+              else
+                echo "::error::Modrinth refused ${name}: $(cat response.json 2>/dev/null)"
+                result="failed"
+                failed=1
+              fi
+              rm -f "$data_file" response.json
+            fi
+            echo "| ${name} | ${version_number} | ${loader_name} | ${gv_text} | ${result} |" >>"$summary"
+            echo "${name}: ${result}"
+          done
+
+          exit "$failed"

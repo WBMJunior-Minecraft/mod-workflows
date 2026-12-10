@@ -1,0 +1,88 @@
+# mod-workflows
+
+Shared GitHub Actions workflows for my Minecraft mods, so each mod repo needs only a
+short file to release to GitHub and Modrinth.
+
+## Mod release
+
+`.github/workflows/modrinth-release.yml` is a reusable workflow. On a version tag it:
+
+1. waits for the mod repo's Build workflow on that commit to pass,
+2. takes the jars that run made, so what ships is what was tested,
+3. creates a GitHub release with every jar and the matching `CHANGELOG.md` section,
+4. uploads each jar to Modrinth as its own version (for example `1.0.0+26.4-fabric`),
+   tagged with its loader and every released Minecraft version in its minor line
+   (a 26.1.2 jar is listed for 26.1, 26.1.1 and 26.1.2).
+
+Versions already on Modrinth are skipped, so a failed run can be re-run. A tag like
+`v1.1.0-beta.1` goes out as beta on Modrinth and as a pre-release on GitHub. On pull
+requests, manual runs, and when no token is set, the Modrinth step is a dry run that
+lists what it would upload in the run summary.
+
+### Using it in a mod repo
+
+The mod repo needs:
+
+- `version=` in `gradle.properties`,
+- a Build workflow (default `build.yml`) that runs on push and uploads the jars as
+  artifacts whose names start with the mod id,
+- jars named `<mod_id>-<loader>-<minecraft>-<version>.jar`,
+- the `MODRINTH_TOKEN` secret (see below).
+
+Then add `.github/workflows/release.yml`:
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+
+jobs:
+  release:
+    uses: WBMJunior/mod-workflows/.github/workflows/modrinth-release.yml@main
+    permissions:
+      contents: write
+      actions: read
+    with:
+      mod_id: serverutilitycommands
+      mod_name: Server Utility Commands
+      modrinth_project: server-utility-commands
+      expected_jars: 8
+      fabric_depends: fabric-api
+      neoforge_depends: ""
+    secrets: inherit
+```
+
+Optional inputs: `build_workflow` (default `build.yml`) and `release_footer` (a line added
+under the changelog).
+
+### The Modrinth token
+
+One Modrinth personal access token with only the **Create versions** scope works for all
+projects. Personal GitHub accounts have no account-wide Actions secrets, so add it to each
+mod repo, either in Settings > Secrets and variables > Actions, or with:
+
+```
+gh secret set MODRINTH_TOKEN --repo WBMJunior/<repo>
+```
+
+To pause uploads for one repo, add the Actions variable `MODRINTH_PUBLISH` with the value
+`false` there.
+
+### Releasing
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The tag must match `version=` in `gradle.properties`, or the run stops before anything
+is released.
+
+## Access
+
+Other repos can only call this workflow while this repo is public. It holds no secrets.
