@@ -43,7 +43,7 @@ on:
 
 jobs:
   release:
-    uses: WBMJunior/mod-workflows/.github/workflows/modrinth-release.yml@main
+    uses: WBMJunior-Minecraft/mod-workflows/.github/workflows/modrinth-release.yml@main
     permissions:
       contents: write
       actions: read
@@ -63,12 +63,17 @@ under the changelog).
 ### The Modrinth token
 
 One Modrinth personal access token with only the **Create versions** scope works for all
-projects. Personal GitHub accounts have no account-wide Actions secrets, so add it to each
-mod repo, either in Settings > Secrets and variables > Actions, or with:
+projects. It is stored once as the organization secret `MODRINTH_TOKEN` on
+WBMJunior-Minecraft (Settings > Secrets and variables > Actions), shared with all
+repositories, and `secrets: inherit` passes it to this workflow. New mod repos need nothing
+added. On GitHub's free plan only public repos can read organization secrets, so a private
+mod repo needs its own copy:
 
 ```
-gh secret set MODRINTH_TOKEN --repo WBMJunior/<repo>
+gh secret set MODRINTH_TOKEN --repo WBMJunior-Minecraft/<repo>
 ```
+
+A repo's own `MODRINTH_TOKEN` takes precedence over the organization's.
 
 To pause uploads for one repo, add the Actions variable `MODRINTH_PUBLISH` with the value
 `false` there.
