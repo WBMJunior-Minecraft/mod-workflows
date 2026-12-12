@@ -111,3 +111,7 @@ is released.
 ## Access
 
 Other repos can only call this workflow while this repo is public. It holds no secrets.
+
+## License
+
+LGPL-3.0-only. See [LICENSE.md](LICENSE.md) and [COPYING](COPYING). By Wesley and Claude.
