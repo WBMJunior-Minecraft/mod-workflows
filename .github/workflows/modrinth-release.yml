@@ -13,6 +13,14 @@ name: Mod release
 # upload in the run summary. Setting the variable MODRINTH_PUBLISH to "false" in a mod
 # repo pauses its uploads.
 #
+# A mod can also build older Minecraft versions on a branch of their own. Tag that branch
+# v<version>+<label>, for example v3.0.0+1.21.1. Its jars join the GitHub release v<version>
+# when that exists, and go to Modrinth like any other jars.
+#
+# Jars for Minecraft 1.x are tagged on Modrinth with their exact version, since one 1.x
+# minor version (1.21) spans releases that mods can't run on together. Jars for 26.x and
+# later are tagged with every release of their minor version, as before.
+#
 # Jars must be named <mod_id>-<loader>-<minecraft>-<version>.jar and be uploaded by the
 # Build workflow as artifacts whose names start with <mod_id>-. See README.md.
 
@@ -70,6 +78,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       version_type: ${{ steps.version.outputs.version_type }}
       is_tag: ${{ steps.version.outputs.is_tag }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
       build_run_id: ${{ steps.build.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +86,7 @@ jobs:
       - name: Read and check the version
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -87,11 +97,20 @@ jobs:
             exit 1
           fi
           if [ "$REF_TYPE" = "tag" ]; then
-            if [ "$REF_NAME" != "v$version" ]; then
-              echo "::error::Tag $REF_NAME doesn't match version=$version in gradle.properties. Tag v$version, or change the version first."
-              exit 1
-            fi
+            case "$REF_NAME" in
+              "v$version"|"v$version+"?*) ;;
+              *)
+                echo "::error::Tag $REF_NAME doesn't match version=$version in gradle.properties. Tag v$version (or v$version+<label> on a branch for older Minecraft), or change the version first."
+                exit 1 ;;
+            esac
             echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            # A v<version>+<label> tag adds its jars to the v<version> release if there is one.
+            release_tag="$REF_NAME"
+            if [ "$REF_NAME" != "v$version" ] && gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              release_tag="v$version"
+            fi
+            echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+            echo "Jars go in the GitHub release $release_tag"
           else
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
           fi
@@ -206,7 +225,7 @@ jobs:
         if: needs.prepare.outputs.is_tag == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -eu
           prerelease=""
@@ -283,7 +302,11 @@ jobs:
             loader="${rest%%-*}"
             rest="${rest#"${loader}"-}"
             mc="${rest%-"${VERSION}".jar}"
-            minor="$(cut -d. -f1-2 <<<"$mc")"
+            # 1.x jars are tagged with their exact version, 26.x and later with their minor version.
+            case "$mc" in
+              1.*) minor="$mc" ;;
+              *) minor="$(cut -d. -f1-2 <<<"$mc")" ;;
+            esac
 
             case "$loader" in
               fabric) deps="$fabric_deps"; loader_name="Fabric" ;;
@@ -291,9 +314,11 @@ jobs:
               *) echo "::error::Unknown loader in ${name}"; exit 1 ;;
             esac
 
-            game_versions="$(jq -c --arg minor "$minor" '
+            game_versions="$(jq -c --arg minor "$minor" --arg mc "$mc" '
                 [ .[] | select(.version_type == "release")
-                      | select(.version == $minor or (.version | startswith($minor + "."))) | .version ]
+                      | select(.version == $minor
+                               or (($mc | startswith("1.") | not) and (.version | startswith($minor + "."))))
+                      | .version ]
                 | sort_by(split(".") | map(tonumber? // 0))' <<<"$game_versions_all")"
             if ! jq -e --arg mc "$mc" 'index($mc) != null' <<<"$game_versions" >/dev/null; then
               echo "::error::Modrinth doesn't list Minecraft ${mc} as a release yet, so ${name} can't be tagged with it."
