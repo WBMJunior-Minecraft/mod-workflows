@@ -14,6 +14,10 @@ short file to release to GitHub and Modrinth.
    tagged with its loader and every released Minecraft version in its minor line
    (a 26.1.2 jar is listed for 26.1, 26.1.1 and 26.1.2).
 
+Jars for Minecraft 1.x are tagged with their exact version instead (`3.0.0+1.21.1-fabric`
+is listed for 1.21.1 only), because releases in a 1.x minor line, like 1.21.1 and 1.21.4,
+can't run the same jar.
+
 Versions already on Modrinth are skipped, so a failed run can be re-run. A tag like
 `v1.1.0-beta.1` goes out as beta on Modrinth and as a pre-release on GitHub. On pull
 requests, manual runs, and when no token is set, the Modrinth step is a dry run that
@@ -59,6 +63,22 @@ jobs:
 
 Optional inputs: `build_workflow` (default `build.yml`) and `release_footer` (a line added
 under the changelog).
+
+### Older Minecraft versions on a branch
+
+A mod can keep an older Minecraft version going on a branch of its own, when that version
+is too far from the main branch to build from the same code. Charm of Sealing builds 26.x on
+`main` and 1.21.1 on the branch `1.21.1`. The branch keeps the same `version=` and its own
+`release.yml` with its own `expected_jars`.
+
+Release the branch with a tag that adds a label after a `+`:
+
+```
+gh api repos/WBMJunior-Minecraft/<repo>/git/refs -f ref=refs/tags/v3.0.0+1.21.1 -f sha=<branch commit>
+```
+
+The branch's jars join the GitHub release `v3.0.0` when it exists, so one release lists
+every version, and go to Modrinth as their own versions.
 
 ### The Modrinth token
 
