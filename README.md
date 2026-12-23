@@ -82,8 +82,10 @@ every version, and go to Modrinth as their own versions.
 
 ### The Modrinth token
 
-One Modrinth personal access token with only the **Create versions** scope works for all
-projects. It is stored once as the organization secret `MODRINTH_TOKEN` on
+One Modrinth personal access token with the **Create versions**, **Read projects** and
+**Read versions** scopes works for all projects. The two read scopes let a tag upload to a
+project that is still a draft or in review, which Modrinth hides from requests without a
+token. It is stored once as the organization secret `MODRINTH_TOKEN` on
 WBMJunior-Minecraft (Settings > Secrets and variables > Actions), shared with all
 repositories, and `secrets: inherit` passes it to this workflow. New mod repos need nothing
 added. On GitHub's free plan only public repos can read organization secrets, so a private
@@ -107,6 +109,18 @@ git push origin v1.0.0
 
 The tag must match `version=` in `gradle.properties`, or the run stops before anything
 is released.
+
+For a brand-new Modrinth project, the order is:
+
+1. Create the project on Modrinth and leave it as a draft.
+2. Make the mod repo public (or give it its own `MODRINTH_TOKEN`, see above).
+3. Push the tag. The run uploads every jar to the draft project.
+4. Submit the project for review on Modrinth. Modrinth only accepts a project with at least
+   one version, so this comes after the tag.
+5. The versions go public when Modrinth approves the project.
+
+A jar uploaded by hand isn't uploaded again if its version number is the one this workflow
+uses, such as `1.0.0+26.4-fabric`; the run skips it and uploads the rest.
 
 ## Access
 

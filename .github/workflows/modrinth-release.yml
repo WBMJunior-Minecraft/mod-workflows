@@ -264,8 +264,23 @@ jobs:
             curl -sS --fail-with-body --retry 3 -H "User-Agent: ${ua}" "$api$1"
           }
 
-          project_id="$(get "/project/${MODRINTH_PROJECT}" | jq -r '.id')"
-          echo "Modrinth project ${MODRINTH_PROJECT} is ${project_id}"
+          # The mod's own project and its versions are read with the token, because
+          # Modrinth only shows a draft or in-review project to its members.
+          get_own() {
+            if [[ -n "${MODRINTH_TOKEN:-}" ]]; then
+              curl -sS --fail-with-body --retry 3 -H "User-Agent: ${ua}" \
+                -H "Authorization: ${MODRINTH_TOKEN}" "$api$1"
+            else
+              get "$1"
+            fi
+          }
+
+          if ! project_json="$(get_own "/project/${MODRINTH_PROJECT}")"; then
+            echo "::error::Modrinth didn't return the project ${MODRINTH_PROJECT}. Check the slug. If the project is a draft or in review, MODRINTH_TOKEN needs the Read projects and Read versions scopes as well as Create versions."
+            exit 1
+          fi
+          project_id="$(jq -r '.id' <<<"$project_json")"
+          echo "Modrinth project ${MODRINTH_PROJECT} is ${project_id} ($(jq -r '.status' <<<"$project_json"))"
 
           dep_json() {
             local slugs="$1" out="[]" id
@@ -279,7 +294,7 @@ jobs:
           neoforge_deps="$(dep_json "$neoforge_depends")"
 
           game_versions_all="$(get "/tag/game_version")"
-          existing="$(get "/project/${project_id}/version" | jq -r '.[].version_number')"
+          existing="$(get_own "/project/${project_id}/version" | jq -r '.[].version_number')"
 
           {
             echo "### Modrinth ($([[ "${DRY_RUN}" == "true" ]] && echo "dry run, nothing uploaded" || echo "publishing"))"
